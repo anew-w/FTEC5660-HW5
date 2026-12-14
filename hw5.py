@@ -49,27 +49,160 @@ WORKERS = 16        # questions answered at the same time
 # The analyst's first instructions. You may change them, but remember: we
 # grade on another desk, so do not write this desk's house style here.
 INITIAL_INSTRUCTIONS = (
-    "You are an analyst at an equity research desk. You answer questions "
-    "about a company's annual report. Use the table and the text."
+    "You are a careful equity-research analyst. Locate the exact row, columns, "
+    "years, and signs in the annual-report table. Preserve the reported units "
+    "and do not infer a house style that is not supported by the desk's answers."
 )
 
 # The reply format is added after the instructions on every call.
 ANSWER_FORMAT = """
-Reply with JSON only: {"answer": <a number>}
-Give amounts in the units of the table (no $ or commas) and percentages as a
-number (12.5 means 12.5%). Do not round to fewer than 4 decimals."""
+Reply with JSON only:
+{"formula": "<arithmetic expression>", "answer": <a number>}
+
+The formula must contain only numbers and + - * / ** ( ), round, and abs. It
+must evaluate directly to the requested answer. Use amounts in the units of the
+table and percentages as a number (12.5 means 12.5%). Treat values in
+parentheses as negative, remove currency signs and commas, and do not round
+intermediate results."""
+
+
+_KINDS = (
+    "change",
+    "growth",
+    "share",
+    "by_how_much",
+    "average",
+    "ratio",
+)
+
+_OPTIMIZER_SYSTEM = """
+You write one general desk-style rule for ONE question kind. The fixed rules
+for locating exact rows, columns, years, signs, units, and exact arithmetic
+cannot be changed. Infer only from the supplied evidence. Never mention company
+names, question IDs, particular table values, or exceptions for one question.
+Never add early-rounding rules.
+
+State whether the evidence points to amount versus percentage, total versus
+per-year growth (compounded or simple average), percentage-point versus
+relative share change, absolute versus signed amount, a different base year,
+or numerator/denominator order.
+
+Reply with JSON only:
+{"rule": "concise general rule"}
+Return {"rule": ""} if no general change is justified.
+""".strip()
+
+
+def _question_kind(question: str) -> str:
+    text = question.strip().lower()
+    if " as a share of " in text:
+        return "share"
+    if text.startswith("what was the change"):
+        return "change"
+    if text.startswith("what was the growth"):
+        return "growth"
+    if text.startswith("by how much"):
+        return "by_how_much"
+    if text.startswith("what was the average"):
+        return "average"
+    if text.startswith("what was the ratio"):
+        return "ratio"
+    return "change"
+
+
+def _instructions_with_rules(rules: dict[str, str]) -> str:
+    lines = []
+    for kind in _KINDS:
+        rule = rules.get(kind, "").strip()
+        if rule:
+            lines.append(f"- {kind}: {rule}")
+        else:
+            lines.append(
+                f"- {kind}: no desk-specific rule has been learned yet; use "
+                "the most natural interpretation supported by the report."
+            )
+    return INITIAL_INSTRUCTIONS + "\n\nLearned desk-style rules:\n" + "\n".join(lines)
+
+
+def _kind_rows(rows: list[dict], kind: str, want_correct: bool,
+               limit: int) -> list[dict]:
+    return [
+        row for row in rows
+        if (_question_kind(row["question"]) == kind
+            and bool(row.get("correct")) == want_correct)
+    ][:limit]
+
+
+def _kind_summary(rows: list[dict]) -> dict[str, dict[str, int]]:
+    summary = {kind: {"correct": 0, "total": 0} for kind in _KINDS}
+    for row in rows:
+        kind = _question_kind(row["question"])
+        summary[kind]["total"] += 1
+        summary[kind]["correct"] += int(bool(row.get("correct")))
+    return summary
+
+
+def _clean_rule(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = " ".join(value.split())
+    if not 8 <= len(text) <= 600:
+        return None
+    if re.search(r"\b[LCT]\d{3}\b", text, flags=re.IGNORECASE):
+        return None
+    return text
+
+
+def _rule_from_reply(packet: dict, current_rule: str) -> str | None:
+    rule = _clean_rule(packet.get("rule") if isinstance(packet, dict) else None)
+    if rule is None or rule == current_rule:
+        return None
+    return rule
+
+
+def _optimizer_prompt(kind: str, current_rule: str, mistakes: list[dict],
+                      successes: list[dict],
+                      summary: dict[str, dict[str, int]]) -> str:
+    wrong_examples = "\n\n".join(mistake_text(row)[:3500] for row in mistakes)
+    correct_examples = "\n\n".join(mistake_text(row)[:1800] for row in successes)
+    return (
+        "Question kind: " + kind
+        + "\n\nCurrent rule: " + (current_rule or "(none)")
+        + "\n\nLearn-set accuracy for this kind:\n"
+        + json.dumps(summary[kind], sort_keys=True)
+        + "\n\nRepresentative mistakes for this kind:\n"
+        + (wrong_examples or "(none)")
+        + "\n\nCorrect examples that the new rule must preserve:\n"
+        + (correct_examples or "(none)")
+        + "\n\nReturn one concise general rule for this question kind. Decide "
+          "whether the errors point to amount versus percentage, total versus "
+          "per-year growth (compounded or simple average), percentage-point "
+          "versus relative share change, absolute versus signed amount, a "
+          "different base year, or "
+          "numerator/denominator order. Do not include company names, question "
+          "IDs, or one-off exceptions."
+    )
 
 
 def answer(llm: Any, instructions: str, item: dict) -> float | None:
     """Answer ONE question with the given instructions; return a number.
 
     ``item`` has "id", "report" (the table and the text) and "question".
-    This simple version makes one call. You may change it, e.g. ask for a
-    formula and compute it with calc(formula), the provided calculator.
+    Every call uses the current instructions and asks the model for an exact
+    formula. The formula is evaluated with the provided calculator.
     """
-    reply = ask(llm, instructions + "\n" + ANSWER_FORMAT,
-                item["report"] + "\n\nQUESTION: " + item["question"])
-    return to_float(parse_json(reply).get("answer"))
+    reply = ask(
+        llm,
+        instructions.strip() + "\n\n" + ANSWER_FORMAT,
+        item["report"] + "\n\nQUESTION: " + item["question"],
+    )
+    packet = parse_json(reply)
+    formula = packet.get("formula")
+    if isinstance(formula, str):
+        exact = calc(formula)
+        if exact is not None:
+            return exact
+    return to_float(packet.get("answer"))
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
@@ -98,7 +231,135 @@ def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
     """
     ### YOUR CODE HERE
     history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+    rounds = max(0, min(int(max_rounds), MAX_ROUNDS))
+    if rounds == 0:
+        return INITIAL_INSTRUCTIONS, history
+    # Baseline: 80 learn + 100 check. Each round uses at most 6 focused
+    # optimizer calls + 100 check, plus 80 learn only when a newly kept policy
+    # needs re-scoring. Five-round ceiling: 180 + 30 + 500 + 4 * 80 = 1030
+    # calls, below the 1,500 limit. Each round still tests one combined policy.
+    keep_margin = 2.0
+    stale_rounds = 0
+
+    best_instructions = INITIAL_INSTRUCTIONS
+    best_rules: dict[str, str] = {}
+    best_learn_score, best_learn_rows = score(
+        llm, best_instructions, learn)
+    best_check_score, _ = score(llm, best_instructions, check)
+    history.append({
+        "round": 0,
+        "stage": "baseline",
+        "learn_score": best_learn_score,
+        "check_score": best_check_score,
+        "best_check_score": best_check_score,
+        "kept": True,
+        "skipped": False,
+        "optimizer_called": False,
+        "optimizer_calls": 0,
+        "rules": "{}",
+        "instructions": best_instructions,
+    })
+
+    if best_check_score >= 99.5:
+        return best_instructions, history
+
+    for round_number in range(1, rounds + 1):
+        if best_learn_rows is None:
+            best_learn_score, best_learn_rows = score(
+                llm, best_instructions, learn)
+        summary = _kind_summary(best_learn_rows)
+        allowed_kinds = [
+            kind for kind in _KINDS
+            if summary[kind]["correct"] < summary[kind]["total"]
+        ]
+        if not allowed_kinds:
+            history.append({
+                "round": round_number,
+                "stage": "optimize",
+                "learn_score": best_learn_score,
+                "check_score": best_check_score,
+                "best_check_score": best_check_score,
+                "kept": False,
+                "skipped": True,
+                "optimizer_called": False,
+                "optimizer_calls": 0,
+                "skip_reason": "no learn-set mistakes",
+                "rules": json.dumps(best_rules, sort_keys=True),
+                "instructions": best_instructions,
+            })
+            break
+
+        changes: dict[str, str] = {}
+        optimizer_calls = 0
+        for kind in allowed_kinds:
+            kind_mistakes = _kind_rows(
+                best_learn_rows, kind, want_correct=False, limit=3)
+            kind_successes = _kind_rows(
+                best_learn_rows, kind, want_correct=True, limit=2)
+            reply = ask(
+                llm_creative,
+                _OPTIMIZER_SYSTEM,
+                _optimizer_prompt(
+                    kind, best_rules.get(kind, ""), kind_mistakes,
+                    kind_successes, summary),
+            )
+            optimizer_calls += 1
+            rule = _rule_from_reply(
+                parse_json(reply), best_rules.get(kind, ""))
+            if rule is not None:
+                changes[kind] = rule
+
+        if not changes:
+            stale_rounds += 1
+            history.append({
+                "round": round_number,
+                "stage": "optimize",
+                "learn_score": best_learn_score,
+                "check_score": best_check_score,
+                "best_check_score": best_check_score,
+                "kept": False,
+                "skipped": True,
+                "optimizer_called": True,
+                "optimizer_calls": optimizer_calls,
+                "skip_reason": "empty, invalid, or non-executable optimizer reply",
+                "rules": json.dumps(best_rules, sort_keys=True),
+                "instructions": best_instructions,
+            })
+            if stale_rounds >= 2:
+                break
+            continue
+
+        proposed_rules = dict(best_rules)
+        proposed_rules.update(changes)
+        new_instructions = _instructions_with_rules(proposed_rules)
+        new_check_score, _ = score(llm, new_instructions, check)
+        kept = new_check_score >= best_check_score + keep_margin
+        if kept:
+            best_instructions = new_instructions
+            best_rules = proposed_rules
+            best_check_score = new_check_score
+            best_learn_rows = None
+            stale_rounds = 0
+        else:
+            stale_rounds += 1
+        history.append({
+            "round": round_number,
+            "stage": "optimize",
+            "learn_score": best_learn_score,
+            "check_score": new_check_score,
+            "best_check_score": best_check_score,
+            "kept": kept,
+            "skipped": False,
+            "optimizer_called": True,
+            "optimizer_calls": optimizer_calls,
+            "changed_kinds": ",".join(sorted(changes)),
+            "rules": json.dumps(proposed_rules, sort_keys=True),
+            "instructions": new_instructions,
+        })
+        if best_check_score >= 99.5 or stale_rounds >= 2:
+            break
+
+    return best_instructions, history
 
 
 # Everything below is provided. No edits are needed.
