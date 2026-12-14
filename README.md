@@ -118,7 +118,7 @@ questions and the desks' answers were written for this course.
 ```mermaid
 flowchart TD
     A[Baseline neutral instructions<br/>answer all learn and check questions] --> B[Group remaining learn mistakes<br/>by question kind]
-    B --> C[Show current instructions, per-kind accuracy,<br/>up to 8 mistakes, and up to 3 correct examples]
+    B --> C[For each affected kind: current rule, per-kind accuracy,<br/>up to 3 mistakes and up to 2 correct examples]
     C --> D[llm_creative proposes readable general rules<br/>only for kinds with remaining mistakes]
     D --> E{Valid and executable<br/>rule change?}
     E -- No --> F[Record a skipped round<br/>keep current instructions]
